@@ -1,22 +1,22 @@
-From 1c2833104b943079f17806e885018a89e9e101f5 Mon Sep 17 00:00:00 2001
+From 5a6529662f0399eea5bd8e7a588f5a29efb7361c Mon Sep 17 00:00:00 2001
 From: DieSkaarj <spooky_molder@hotmail.com>
-Date: Thu, 3 Dec 2026 13:40:03 +0000
-Subject: [PATCH] hw/scsi: add legacy CD-DA and SCSI-2 support for
-scsi-generic
+Date: Fri, 4 Dec 2026 13:07:32 +0000
+Subject: [PATCH]  hw/scsi: add legacy CD-DA and SCSI-2 support for scsi
 
-Add command definitions and transfer length handling for legacy SCSI-2
-CD-DA audio commands in scsi-generic so pre-MMC-5 guest drivers can
-control audio playback on passed-through optical drives.
+ Add command definitions and transfer length handling for
+ legacy SCSI-2 CD-DA audio commands in scsi-generic so pre-MMC-5
+ guest drivers can control audio playback on passed-through
+ optical drives.
 
 Signed-off-by: DieSkaarj <spooky_molder@hotmail.com>
 ---
  hw/scsi/scsi-bus.c       | 77 +++++++++++++++++++++++++++++++++++++---
- hw/scsi/scsi-generic.c   | 41 +++++++++++++++++++--
+ hw/scsi/scsi-generic.c   | 47 ++++++++++++++++++++++--
  include/scsi/constants.h |  8 +++++
- 3 files changed, 120 insertions(+), 6 deletions(-)
+ 3 files changed, 126 insertions(+), 6 deletions(-)
 
 diff --git a/hw/scsi/scsi-bus.c b/hw/scsi/scsi-bus.c
-index b4c38c083e..529c8acc0f 100644
+index b4c38c083e..63d5ac3953 100644
 --- a/hw/scsi/scsi-bus.c
 +++ b/hw/scsi/scsi-bus.c
 @@ -1169,6 +1169,12 @@ static int scsi_req_xfer(SCSICommand *cmd, SCSIDevice *dev, uint8_t *buf)
@@ -32,7 +32,7 @@ index b4c38c083e..529c8acc0f 100644
          cmd->xfer = 0;
          break;
      case VERIFY_10:
-@@ -1241,12 +1247,67 @@ static int scsi_req_xfer(SCSICommand *cmd, SCSIDevice *dev, uint8_t *buf)
+@@ -1241,12 +1247,66 @@ static int scsi_req_xfer(SCSICommand *cmd, SCSIDevice *dev, uint8_t *buf)
      case SEND_DIAGNOSTIC:
          cmd->xfer = buf[4] | (buf[3] << 8);
          break;
@@ -59,8 +59,7 @@ index b4c38c083e..529c8acc0f 100644
 +         *     2336: Mode 2 / Formless
 +         *     2352: Raw Audio / CDDA
 +         */
-+        if ((buf[1] & 0x1c) == 0x00 || (buf[1] & 0x1c) == 0x04
-+            || (buf[9] & 0xf8) == 0xf8) {
++        if ((buf[1] & 0x1c) == 0x04 || (buf[9] & 0xf8) == 0xf8) {
 +            sector_size = 2352;
 +        } else {
 +            if (buf[9] & 0x08) { /* EDC/ECC */
@@ -101,7 +100,7 @@ index b4c38c083e..529c8acc0f 100644
      case PERSISTENT_RESERVE_OUT:
          cmd->xfer = ldl_be_p(&buf[5]) & 0xffffffffULL;
          break;
-@@ -1388,7 +1449,7 @@ static int scsi_req_scanner_length(SCSICommand *cmd, SCSIDevice *dev, uint8_t *b
+@@ -1388,7 +1448,7 @@ static int scsi_req_scanner_length(SCSICommand *cmd, SCSIDevice *dev, uint8_t *b
      return 0;
  }
  
@@ -110,7 +109,7 @@ index b4c38c083e..529c8acc0f 100644
  {
      if (!cmd->xfer) {
          cmd->mode = SCSI_XFER_NONE;
-@@ -1423,7 +1484,6 @@ static void scsi_cmd_xfer_mode(SCSICommand *cmd)
+@@ -1423,7 +1483,6 @@ static void scsi_cmd_xfer_mode(SCSICommand *cmd)
      case WRITE_LONG_10:
      case WRITE_SAME_10:
      case WRITE_SAME_16:
@@ -118,7 +117,7 @@ index b4c38c083e..529c8acc0f 100644
      case SEARCH_HIGH_12:
      case SEARCH_EQUAL_12:
      case SEARCH_LOW_12:
-@@ -1440,6 +1500,10 @@ static void scsi_cmd_xfer_mode(SCSICommand *cmd)
+@@ -1440,6 +1499,10 @@ static void scsi_cmd_xfer_mode(SCSICommand *cmd)
           */
          cmd->mode = SCSI_XFER_TO_DEV;
          break;
@@ -129,13 +128,14 @@ index b4c38c083e..529c8acc0f 100644
      case ATA_PASSTHROUGH_12:
      case ATA_PASSTHROUGH_16:
          /* T_DIR */
-@@ -1484,7 +1548,12 @@ int scsi_req_parse_cdb(SCSIDevice *dev, SCSICommand *cmd, uint8_t *buf,
+@@ -1484,7 +1547,13 @@ int scsi_req_parse_cdb(SCSIDevice *dev, SCSICommand *cmd, uint8_t *buf,
          return rc;
  
      memcpy(cmd->buf, buf, cmd->len);
 -    scsi_cmd_xfer_mode(cmd);
-+    if (cmd->buf[0] == READ_TOC && cmd->len == 10 &&
-+        (cmd->buf[9] & 0xc0) && (cmd->buf[2] & 0x0f) == 0) {
++    if (dev->type == TYPE_ROM && cmd->buf[0] == READ_TOC &&
++        cmd->len == 10 && (cmd->buf[9] & 0xc0) &&
++        (cmd->buf[2] & 0x0f) == 0) {
 +        cmd->buf[2] |= (cmd->buf[9] >> 6) & 0x03;
 +        cmd->buf[9] = 0x00;
 +    }
@@ -144,10 +144,10 @@ index b4c38c083e..529c8acc0f 100644
      return 0;
  }
 diff --git a/hw/scsi/scsi-generic.c b/hw/scsi/scsi-generic.c
-index 747a0aa61b..5463de6815 100644
+index 747a0aa61b..609ac8f8de 100644
 --- a/hw/scsi/scsi-generic.c
 +++ b/hw/scsi/scsi-generic.c
-@@ -748,9 +748,46 @@ static void scsi_read_complete(void * opaque, int ret)
+@@ -748,9 +748,52 @@ static void scsi_read_complete(void * opaque, int ret)
      }
  
      /*
@@ -157,28 +157,34 @@ index 747a0aa61b..5463de6815 100644
 +     * with specific parameters when the BDS is opened readonly.
       */
 +    if (s->type == TYPE_ROM && r->req.cmd.buf[0] == MODE_SENSE_10 &&
-+        (r->req.cmd.buf[2] & 0x3f) == 0x2a && len >= 16) {
-+        /*
-+         * Clear DVD read bits (byte 11 = page offset 3)
-+         * and ensure Audio Play bit (byte 12 = page offset 4)
-+         */
-+        r->buf[11] &= ~0x38;
-+        r->buf[12] |= 0x01;
++        (r->req.cmd.buf[2] & 0x3f) == 0x2a && len >= 8) {
++        uint16_t bd_len = lduw_be_p(&r->buf[6]);
++        size_t page_off = 8 + bd_len;
++        if (len >= page_off + 5 && (r->buf[page_off] & 0x3f) == 0x2a) {
++            /*
++             * Clear DVD read bits (page offset 3)
++             * and ensure Audio Play bit (page offset 4)
++             */
++            r->buf[page_off + 3] &= ~0x38;
++            r->buf[page_off + 4] |= 0x01;
++        }
 +    }
-+
 +    if (s->type == TYPE_ROM && r->req.cmd.buf[0] == MODE_SENSE &&
-+        (r->req.cmd.buf[2] & 0x3f) == 0x0e && len >= 20) {
++        (r->req.cmd.buf[2] & 0x3f) == 0x0e &&
++        !(r->req.cmd.buf[1] & 0x08) && len >= 20) {
 +        /*
 +         * Modern MMC drives omit the 8-byte block descriptor (bd_len == 0).
-+         * Shift Page 0x0E to offset 12 to satisfy legacy SCSI-2 drivers
++         * Shift Page 0x0E to offset 12 if the guest allocated enough space.
 +         */
-+        if (r->buf[3] == 0 && r->buf[4] == 0x0e && len >= 28) {
-+            uint8_t page0e[16] = {0};
++        if (r->buf[3] == 0 && r->buf[4] == 0x0e &&
++            r->req.cmd.buf[4] >= 28 && r->buflen >= 28) {
++            uint8_t page0e[16];
 +            memcpy(page0e, &r->buf[4], 16);
 +            memset(&r->buf[4], 0, 8);
 +            r->buf[0] = 0x1b; /* Mode data length = 27 */
 +            r->buf[3] = 0x08; /* Block descriptor length = 8 */
 +            memcpy(&r->buf[12], page0e, 16);
++            len = 28;
 +        }
 +        /* Ensure audio output ports 0 & 1 are mapped and unmuted if zeroed */
 +        if (r->buf[3] == 0x08 && r->buf[12] == 0x0e && len >= 28) {
