@@ -1,0 +1,232 @@
+From 1c2833104b943079f17806e885018a89e9e101f5 Mon Sep 17 00:00:00 2001
+From: DieSkaarj <spooky_molder@hotmail.com>
+Date: Thu, 3 Dec 2026 13:40:03 +0000
+Subject: [PATCH] hw/scsi: add legacy CD-DA and SCSI-2 support for
+scsi-generic
+
+Add command definitions and transfer length handling for legacy SCSI-2
+CD-DA audio commands in scsi-generic so pre-MMC-5 guest drivers can
+control audio playback on passed-through optical drives.
+
+Signed-off-by: DieSkaarj <spooky_molder@hotmail.com>
+---
+ hw/scsi/scsi-bus.c       | 77 +++++++++++++++++++++++++++++++++++++---
+ hw/scsi/scsi-generic.c   | 41 +++++++++++++++++++--
+ include/scsi/constants.h |  8 +++++
+ 3 files changed, 120 insertions(+), 6 deletions(-)
+
+diff --git a/hw/scsi/scsi-bus.c b/hw/scsi/scsi-bus.c
+index b4c38c083e..529c8acc0f 100644
+--- a/hw/scsi/scsi-bus.c
++++ b/hw/scsi/scsi-bus.c
+@@ -1169,6 +1169,12 @@ static int scsi_req_xfer(SCSICommand *cmd, SCSIDevice *dev, uint8_t *buf)
+     case PRE_FETCH:
+     case PRE_FETCH_16:
+     case ALLOW_OVERWRITE:
++    case PLAY_AUDIO_10:
++    case PLAY_AUDIO_12:
++    case PLAY_AUDIO_MSF:
++    case PLAY_AUDIO_TRACK_INDEX:
++    case PLAY_TRACK_RELATIVE_10:
++    case PAUSE_RESUME:
+         cmd->xfer = 0;
+         break;
+     case VERIFY_10:
+@@ -1241,12 +1247,67 @@ static int scsi_req_xfer(SCSICommand *cmd, SCSIDevice *dev, uint8_t *buf)
+     case SEND_DIAGNOSTIC:
+         cmd->xfer = buf[4] | (buf[3] << 8);
+         break;
+-    case READ_CD:
++    case READ_TOC:
++    case READ_SUBCHANNEL:
++    case READ_HEADER:
++    case GET_CONFIGURATION:
++        cmd->xfer = buf[8] | (buf[7] << 8);
++        break;
+     case READ_BUFFER:
+     case WRITE_BUFFER:
+     case SEND_CUE_SHEET:
+         cmd->xfer = buf[8] | (buf[7] << 8) | (buf[6] << 16);
+         break;
++    case READ_CD: {
++        uint32_t sector_count = buf[8] | (buf[7] << 8) | (buf[6] << 16);
++        uint32_t sector_size = 0;
++
++        /*
++         * User Data Payload size of:
++         *     2048: Mode 1, Mode 2 / XA Form 1,
++         *     2324: Mode 2 / XA Form 2
++         *     2336: Mode 2 / Formless
++         *     2352: Raw Audio / CDDA
++         */
++        if ((buf[1] & 0x1c) == 0x00 || (buf[1] & 0x1c) == 0x04
++            || (buf[9] & 0xf8) == 0xf8) {
++            sector_size = 2352;
++        } else {
++            if (buf[9] & 0x08) { /* EDC/ECC */
++                sector_size += 288;
++            }
++            if (buf[9] & 0x10) { /* User data */
++                if ((buf[1] & 0x1c) == 0x0c) {
++                    sector_size += 2336; /* Mode 2 / XA Formless */
++                } else if ((buf[1] & 0x1c) == 0x14) {
++                    sector_size += 2324; /* Mode 2 / XA Form 2  */
++                } else {
++                    sector_size += 2048; /* Mode 1 / Mode 2 / XA Form 1 */
++                }
++            }
++            if (buf[9] & 0x20) { /* Header */
++                sector_size += 4;
++            }
++            if (buf[9] & 0x40) { /* Sub-header */
++                sector_size += 8;
++            }
++            if (buf[9] & 0x80) { /* Sync */
++                sector_size += 12;
++            }
++        }
++        /* Sub-channel data selection (buf[10]) */
++        switch (buf[10] & 0x07) {
++        case 1: /* Raw P-W */
++        case 4: /* Formatted P-W */
++            sector_size += 96;
++            break;
++        case 2: /* Formatted Q */
++            sector_size += 16;
++            break;
++        }
++        cmd->xfer = sector_count * sector_size;
++        break;
++    }
+     case PERSISTENT_RESERVE_OUT:
+         cmd->xfer = ldl_be_p(&buf[5]) & 0xffffffffULL;
+         break;
+@@ -1388,7 +1449,7 @@ static int scsi_req_scanner_length(SCSICommand *cmd, SCSIDevice *dev, uint8_t *b
+     return 0;
+ }
+ 
+-static void scsi_cmd_xfer_mode(SCSICommand *cmd)
++static void scsi_cmd_xfer_mode(SCSIDevice *dev, SCSICommand *cmd)
+ {
+     if (!cmd->xfer) {
+         cmd->mode = SCSI_XFER_NONE;
+@@ -1423,7 +1484,6 @@ static void scsi_cmd_xfer_mode(SCSICommand *cmd)
+     case WRITE_LONG_10:
+     case WRITE_SAME_10:
+     case WRITE_SAME_16:
+-    case UNMAP:
+     case SEARCH_HIGH_12:
+     case SEARCH_EQUAL_12:
+     case SEARCH_LOW_12:
+@@ -1440,6 +1500,10 @@ static void scsi_cmd_xfer_mode(SCSICommand *cmd)
+          */
+         cmd->mode = SCSI_XFER_TO_DEV;
+         break;
++    case UNMAP:
++        cmd->mode = (dev->type == TYPE_ROM) ?
++                    SCSI_XFER_FROM_DEV : SCSI_XFER_TO_DEV;
++        break;
+     case ATA_PASSTHROUGH_12:
+     case ATA_PASSTHROUGH_16:
+         /* T_DIR */
+@@ -1484,7 +1548,12 @@ int scsi_req_parse_cdb(SCSIDevice *dev, SCSICommand *cmd, uint8_t *buf,
+         return rc;
+ 
+     memcpy(cmd->buf, buf, cmd->len);
+-    scsi_cmd_xfer_mode(cmd);
++    if (cmd->buf[0] == READ_TOC && cmd->len == 10 &&
++        (cmd->buf[9] & 0xc0) && (cmd->buf[2] & 0x0f) == 0) {
++        cmd->buf[2] |= (cmd->buf[9] >> 6) & 0x03;
++        cmd->buf[9] = 0x00;
++    }
++    scsi_cmd_xfer_mode(dev, cmd);
+     cmd->lba = scsi_cmd_lba(cmd);
+     return 0;
+ }
+diff --git a/hw/scsi/scsi-generic.c b/hw/scsi/scsi-generic.c
+index 747a0aa61b..5463de6815 100644
+--- a/hw/scsi/scsi-generic.c
++++ b/hw/scsi/scsi-generic.c
+@@ -748,9 +748,46 @@ static void scsi_read_complete(void * opaque, int ret)
+     }
+ 
+     /*
+-     * Patch MODE SENSE device specific parameters if the BDS is opened
+-     * readonly.
++     * MODE SENSE for legacy SCSI-2 devices
++     * with specific parameters when the BDS is opened readonly.
+      */
++    if (s->type == TYPE_ROM && r->req.cmd.buf[0] == MODE_SENSE_10 &&
++        (r->req.cmd.buf[2] & 0x3f) == 0x2a && len >= 16) {
++        /*
++         * Clear DVD read bits (byte 11 = page offset 3)
++         * and ensure Audio Play bit (byte 12 = page offset 4)
++         */
++        r->buf[11] &= ~0x38;
++        r->buf[12] |= 0x01;
++    }
++
++    if (s->type == TYPE_ROM && r->req.cmd.buf[0] == MODE_SENSE &&
++        (r->req.cmd.buf[2] & 0x3f) == 0x0e && len >= 20) {
++        /*
++         * Modern MMC drives omit the 8-byte block descriptor (bd_len == 0).
++         * Shift Page 0x0E to offset 12 to satisfy legacy SCSI-2 drivers
++         */
++        if (r->buf[3] == 0 && r->buf[4] == 0x0e && len >= 28) {
++            uint8_t page0e[16] = {0};
++            memcpy(page0e, &r->buf[4], 16);
++            memset(&r->buf[4], 0, 8);
++            r->buf[0] = 0x1b; /* Mode data length = 27 */
++            r->buf[3] = 0x08; /* Block descriptor length = 8 */
++            memcpy(&r->buf[12], page0e, 16);
++        }
++        /* Ensure audio output ports 0 & 1 are mapped and unmuted if zeroed */
++        if (r->buf[3] == 0x08 && r->buf[12] == 0x0e && len >= 28) {
++            if (r->buf[20] == 0) {
++                r->buf[20] = 0x01; /* Output port 0 -> Channel 0 */
++                r->buf[21] = 0xff; /* Volume 255 */
++            }
++            if (r->buf[22] == 0) {
++                r->buf[22] = 0x02; /* Output port 1 -> Channel 1 */
++                r->buf[23] = 0xff; /* Volume 255 */
++            }
++        }
++    }
++
+     if ((s->type == TYPE_DISK || s->type == TYPE_TAPE || s->type == TYPE_ZBC) &&
+         !blk_is_writable(s->conf.blk) &&
+         (r->req.cmd.buf[0] == MODE_SENSE ||
+diff --git a/include/scsi/constants.h b/include/scsi/constants.h
+index bb3981a779..b4d4104150 100644
+--- a/include/scsi/constants.h
++++ b/include/scsi/constants.h
+@@ -88,11 +88,18 @@
+ #define CHANGE_DEFINITION     0x40
+ #define WRITE_SAME_10         0x41
+ #define UNMAP                 0x42
++#define READ_SUBCHANNEL       0x42
+ #define READ_TOC              0x43
+ #define REPORT_DENSITY_SUPPORT 0x44
++#define READ_HEADER           0x44
++#define PLAY_AUDIO_10         0x45
+ #define GET_CONFIGURATION     0x46
++#define PLAY_AUDIO_MSF        0x47
++#define PLAY_AUDIO_TRACK_INDEX 0x48
+ #define SANITIZE              0x48
++#define PLAY_TRACK_RELATIVE_10 0x49
+ #define GET_EVENT_STATUS_NOTIFICATION 0x4a
++#define PAUSE_RESUME          0x4b
+ #define LOG_SELECT            0x4c
+ #define LOG_SENSE             0x4d
+ #define READ_DISC_INFORMATION 0x51
+@@ -130,6 +137,7 @@
+ #define MAINTENANCE_IN        0xa3
+ #define MAINTENANCE_OUT       0xa4
+ #define MOVE_MEDIUM           0xa5
++#define PLAY_AUDIO_12         0xa5
+ #define EXCHANGE_MEDIUM       0xa6
+ #define SET_READ_AHEAD        0xa7
+ #define READ_12               0xa8
+-- 
+2.56.1
+
